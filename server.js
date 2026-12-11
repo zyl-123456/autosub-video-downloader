@@ -212,6 +212,10 @@ function decodeYtdlpLine(bytes) {
 }
 
 function startDownload(task) {
+  // 抖音单独走 f2：yt-dlp 的 Douyin 提取器发的是无签名请求，被抖音 Argus 风控
+  // 拦成 403 后抛一句硬编码的 "Fresh cookies needed"（与 cookie 无关，见 commit 902fc47）。
+  if (isDouyinUrl(task.url)) return startDouyinDownload(task);
+
   // 体检：yt-dlp 缺失或只是启动器桩时先自愈，别把晦涩的 Python 报错甩给用户
   if (!refreshYtdlpHealth()) {
     task.status = 'error';
@@ -363,6 +367,236 @@ function startDownload(task) {
       if (!task.lastError) task.lastError = `进程退出码 ${code}`;
       saveTaskState(task);
       broadcast(task);
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 抖音下载（f2）
+// 背景：yt-dlp 2026.12 的 Douyin 提取器请求 aweme/detail 时不做签名，被平台
+// Argus 风控返回 403，然后抛 "Fresh cookies (not necessarily logged in) are
+// needed" —— 这句是硬编码兜底文案，喂真实 cookie 也一样（已实测 + 多源印证）。
+// 因此抖音改走 f2（第三方库，自己算 a_bogus 签名），但抖音同时校验浏览器
+// 指纹（Uifid），所以仍需一份"新鲜"的登录态 cookie。
+//
+// Cookie 从项目的 cookies 池自动取（任何 cookies*.txt 里 douyin.com 的行），
+// 也可在 config.json 用 f2Cookie 直接给整串；f2 可执行文件路径用 f2 字段覆盖。
+// ---------------------------------------------------------------------------
+const F2_EXE = (() => {
+  const cfg = CFG.f2 ? String(CFG.f2).trim() : '';
+  if (cfg) return cfg;
+  const def = 'E:\\F2\\venv\\Scripts\\f2.exe';   // 本项目在 E 盘装的专用环境
+  return fs.existsSync(def) ? def : 'f2';
+})();
+const DOUYIN_COOKIE_HINT =
+  '抖音需要一份新鲜的浏览器 Cookie（平台会校验浏览器指纹，程序自己读不到 Chrome 158+ 的加密库）：' +
+  '用扩展「Get cookies.txt LOCALLY」在已打开的抖音页面导出，保存为 cookies-douyin.txt 放进项目目录，再重试即可。';
+
+function isDouyinUrl(u) {
+  try { return /(^|\.)douyin\.com$/i.test(new URL(String(u)).hostname); } catch (e) { return false; }
+}
+
+// 从 cookies*.txt 池里挑出属于该域名的 cookie，拼成 f2 -k 需要的 "k=v; k2=v2"
+function cookieStringFor(host) {
+  const seen = new Map();
+  let names = [];
+  try { names = fs.readdirSync(BASE).filter(n => /^cookies.*\.txt$/i.test(n)); } catch (e) {}
+  for (const n of names) {
+    let lines = [];
+    try { lines = fs.readFileSync(path.join(BASE, n), 'utf8').split(/\r?\n/); } catch (e) { continue; }
+    for (const line of lines) {
+      if (!line || line.startsWith('#')) continue;
+      const p = line.split('\t');
+      if (p.length < 7) continue;
+      const dom = String(p[0]).replace(/^\./, '').toLowerCase();
+      if (host !== dom && !host.endsWith('.' + dom)) continue;
+      if (p[5] && p[6]) seen.set(p[5], p[6]);
+    }
+  }
+  return [...seen.entries()].map(([k, v]) => k + '=' + v).join('; ');
+}
+
+// 把 f2 的输出按行切好再解码（和 yt-dlp 一样处理 GBK / 半个多字节字符）
+function pipeLines(proc, onLine) {
+  let rawBuf = Buffer.alloc(0);
+  const onData = (buf) => {
+    rawBuf = Buffer.concat([rawBuf, buf]);
+    let start = 0;
+    const lines = [];
+    for (let i = 0; i < rawBuf.length; i++) {
+      const b = rawBuf[i];
+      if (b === 0x0A || b === 0x0D) {
+        if (i > start) lines.push(rawBuf.slice(start, i));
+        start = i + 1;
+        if (b === 0x0D && rawBuf[i + 1] === 0x0A) { i++; start = i + 1; }
+      }
+    }
+    rawBuf = rawBuf.slice(start);
+    for (const lb of lines) { const l = decodeYtdlpLine(lb); if (l) onLine(l); }
+  };
+  proc.stdout.on('data', onData);
+  proc.stderr.on('data', onData);
+  proc.on('close', () => {
+    if (!rawBuf.length) return;
+    const l = decodeYtdlpLine(rawBuf);
+    rawBuf = Buffer.alloc(0);
+    if (l) onLine(l);
+  });
+}
+
+// 文件名净化：Windows 非法字符、控制字符、结尾的点与空格、超长截断
+function safeName(s, max = 80) {
+  let out = String(s || '')
+    .replace(/[\\/:*?"<>|]/g, ' ')
+    .replace(/[\u0000-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/, '');
+  if (out.length > max) out = out.slice(0, max).trim();
+  return out || 'douyin';
+}
+
+// 在目录里找最新的视频文件（f2 保存下来的成品）
+function newestVideoIn(dir) {
+  const exts = ['.mp4', '.webm', '.mkv', '.mov', '.m4v'];
+  let best = null;
+  const walk = (d) => {
+    let entries = [];
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch (e) { return; }
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { walk(p); continue; }
+      if (!exts.some(x => e.name.toLowerCase().endsWith(x))) continue;
+      try {
+        const st = fs.statSync(p);
+        if (!best || st.mtimeMs > best.mtimeMs) best = { file: p, mtimeMs: st.mtimeMs };
+      } catch (e) {}
+    }
+  };
+  walk(dir);
+  return best ? best.file : null;
+}
+
+function startDouyinDownload(task) {
+  task.status = 'downloading';
+  task.percent = 0;
+  task.log = [];
+  task.kind = 'douyin';
+
+  const awemeId = extractVideoId(task.url);
+  const cookie = (CFG.f2Cookie && String(CFG.f2Cookie).trim()) || cookieStringFor('douyin.com');
+  if (!cookie) {
+    task.status = 'error';
+    task.lastError = DOUYIN_COOKIE_HINT;
+    saveTaskState(task); broadcast(task);
+    return;
+  }
+
+  const tmpDir = path.join(OUT_DIR, '.f2tmp-' + task.id);
+  try { fs.mkdirSync(tmpDir, { recursive: true }); } catch (e) {}
+
+  // -M one：单个作品；-n：命名模板（昵称_作品ID_文案，服务端再按项目规范重命名）
+  const args = [
+    'dy', '-M', 'one',
+    '-u', normalizeDouyinUrl(task.url),
+    '-p', tmpDir,
+    '-n', '{nickname}_{aweme_id}_{desc}',
+    '-k', cookie,
+  ];
+
+  const env = Object.assign({}, process.env, { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' });
+  let proc;
+  try {
+    proc = spawn(F2_EXE, args, { cwd: BASE, windowsHide: true, env });
+  } catch (e) {
+    task.status = 'error'; task.lastError = '启动 f2 失败：' + e.message;
+    saveTaskState(task); broadcast(task);
+    return;
+  }
+  task.proc = proc;
+
+  // f2 不输出可解析的总进度，至少把"已落盘多少 MB"反映到界面上，别让进度条干等
+  const poll = setInterval(() => {
+    const f = newestVideoIn(tmpDir);
+    if (!f) return;
+    try {
+      task.size = (fs.statSync(f).size / 1048576).toFixed(1) + ' MiB';
+      broadcast(task);
+    } catch (e) {}
+  }, 2000);
+  const stopPoll = () => { clearInterval(poll); };
+
+  proc.on('error', (e) => {
+    stopPoll();
+    task.status = 'error';
+    task.lastError = `f2 启动失败（${F2_EXE}）：${e.message}`;
+    saveTaskState(task); broadcast(task);
+  });
+
+  pipeLines(proc, (line) => {
+    task.log.push(line);
+    if (task.log.length > 200) task.log.shift();
+    const pm = line.match(/(\d{1,3})%/);          // f2 若输出百分比就用它
+    if (pm) { task.percent = Math.min(99, parseInt(pm[1], 10)); broadcast(task); }
+    if (/403|Forbidden/i.test(line)) task.lastError = DOUYIN_COOKIE_HINT;
+    else if (/\bERROR\b/.test(line) && !task.lastError) task.lastError = line.replace(/^\s*ERROR\s*/, '').trim();
+  });
+
+  proc.on('close', (code) => {
+    stopPoll();
+    task.proc = null;
+    if (code === 0) {
+      const src = newestVideoIn(tmpDir);
+      if (!src) {
+        task.status = 'error';
+        task.lastError = task.lastError || 'f2 未产出视频文件（可能链接失效或需要更新 yt-dlp/f2）';
+        saveTaskState(task); broadcast(task);
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+        return;
+      }
+      // 按项目规范落盘：<标题>/<标题> [aweme_id].ext
+      const base = path.basename(src).replace(/\.[^.]+$/, '');
+      const ext = path.extname(src);
+      const id = (base.match(/(\d{15,})/) || [])[1] || awemeId;
+      let title = base;
+      if (id) {
+        const parts = base.split('_');
+        const i = parts.findIndex(x => x.includes(id));
+        const after = i >= 0 ? parts.slice(i + 1).join('_') : '';
+        const before = i > 0 ? parts.slice(0, i).join('_').replace(new RegExp('^' + id + '_?'), '') : '';
+        title = (after || before || id);
+      }
+      title = safeName(title);
+      const destDir = path.join(OUT_DIR, title);
+      const destFile = path.join(destDir, `${title} [${id || task.id}]${ext}`);
+      try {
+        fs.mkdirSync(destDir, { recursive: true });
+        fs.renameSync(src, destFile);
+      } catch (e) {
+        task.status = 'error';
+        task.lastError = '保存文件失败：' + e.message;
+        saveTaskState(task); broadcast(task);
+        return;
+      }
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+
+      task.status = 'done';
+      task.percent = 100;
+      task.filename = destFile;
+      task.hasSub = hasChineseSubForFile(destFile);
+      saveTaskState(task); broadcast(task);
+
+      if (AUTO_TRANSCRIBE && !task.hasSub) {
+        const subTask = { id: ++taskSeq, url: task.url, filename: destFile, status: 'queued', percent: 0, log: [] };
+        tasks.set(subTask.id, subTask);
+        saveTaskState(subTask); broadcast(subTask);
+        startTranscribe(subTask);
+      }
+    } else {
+      task.status = 'error';
+      if (!task.lastError) task.lastError = `f2 退出码 ${code}。` + DOUYIN_COOKIE_HINT;
+      saveTaskState(task); broadcast(task);
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
     }
   });
 }
