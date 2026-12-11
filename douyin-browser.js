@@ -12,9 +12,13 @@
  *   3) 带 Referer 下载两条流（CDN 只校验 Referer/UA，不校验签名）
  *   4) ffmpeg -c copy 合成 mp4
  *
- * 用法：node douyin-browser.js <视频页URL> <输出目录>
+ * 用法：node douyin-browser.js <视频页URL> <输出目录> [--probe]
  * 输出协议（由 server.js 解析）：
  *   [标题] xxx / [进度] N% / [完成] <文件绝对路径>|<标题> / [错误] xxx
+ *
+ * --probe 探针模式：只抓流地址并核实 CDN 是否仍"只认 Referer"，不下载媒体、不写输出目录。
+ *   供 _verify-douyin.js 回归用（见 04 的 TD-002）。退出码：0 抓到且 CDN 可用；2 抓到但 CDN 拒绝；1 没抓到。
+ *   注意探针用独立标记 [探针完成]，不带 [完成]，避免被 server.js 误当成下载成功。
  */
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -24,7 +28,10 @@ const http = require('http');
 const https = require('https');
 
 const URL_ARG = process.argv[2];
-const OUT_DIR = process.argv[3] || path.join(__dirname, 'downloaded videos');
+const PROBE = process.argv.includes('--probe');
+const OUT_DIR = (process.argv[3] && !process.argv[3].startsWith('--'))
+  ? process.argv[3]
+  : path.join(__dirname, 'downloaded videos');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 const FFMPEG = (() => {
   const local = path.join(__dirname, 'ffmpeg', 'bin', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
@@ -91,6 +98,42 @@ function download(url, dest, onBytes) {
       req.on('error', reject);
     };
     go(url);
+  });
+}
+
+// 探针：只发一次极小范围请求，确认 CDN 仍接受"只带 Referer"的下载（04 的 TD-005 前提）
+// 只读响应头就断开，不落盘。返回 { status, ok, type, total }
+function probeCdn(u, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    const mod = u.startsWith('https:') ? https : http;
+    const req = mod.get(u, {
+      headers: {
+        'User-Agent': UA,
+        'Referer': 'https://www.douyin.com/',
+        'Accept': '*/*',
+        'Range': 'bytes=0-1023',
+      },
+      timeout: 20000,
+    }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects < 5) {
+        res.resume();
+        const next = new URL(res.headers.location, u).toString();
+        return resolve(probeCdn(next, redirects + 1));
+      }
+      const cr = String(res.headers['content-range'] || '');          // bytes 0-1023/97000000
+      const m = cr.match(/\/(\d+)\s*$/);
+      const total = m ? Number(m[1]) : Number(res.headers['content-length'] || 0);
+      const info = {
+        status: res.statusCode,
+        ok: res.statusCode === 200 || res.statusCode === 206,
+        type: String(res.headers['content-type'] || '').split(';')[0],
+        total,
+      };
+      res.destroy();   // 头到手就断，不留连接
+      resolve(info);
+    });
+    req.on('timeout', () => req.destroy(new Error('探针超时')));
+    req.on('error', reject);
   });
 }
 
@@ -216,6 +259,22 @@ function mergeTo(videoFile, audioFile, outFile) {
     const a = media.find((x) => x.type === 'audio');
     if (!v) throw new Error('没抓到视频流（页面可能要求验证码，或该作品已删除/私密）');
     say(`[轨道] video=${v ? '有' : '无'} audio=${a ? '有' : '无'}`);
+
+    // 探针模式：URL 已拿到就到此为止，不下载、不建目录
+    if (PROBE) {
+      say('[探针] video=' + v.url);
+      if (a) say('[探针] audio=' + a.url);
+      const chk = await probeCdn(v.url);
+      say(`[探针] cdn=${chk.status} type=${chk.type || '?'} size=${chk.total || '?'}`);
+      if (a) {
+        const chkA = await probeCdn(a.url);
+        say(`[探针] cdn-audio=${chkA.status}`);
+        chk.ok = chk.ok && chkA.ok;
+      }
+      say(`[探针完成] video=${v ? 1 : 0} audio=${a ? 1 : 0} cdn=${chk.ok ? 'ok' : 'bad'}`);
+      cleanup();
+      process.exit(chk.ok ? 0 : 2);
+    }
 
     fs.mkdirSync(OUT_DIR, { recursive: true });
     const tmpV = path.join(OUT_DIR, '.v.part');
