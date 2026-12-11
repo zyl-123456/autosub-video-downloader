@@ -1,0 +1,15 @@
+# 统一换行符：仓库内一律 LF，避免中文 Windows 上整文件 diff
+* text=auto eol=lf
+
+# 二进制文件不做换行转换
+*.exe binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webm binary
+*.mp4 binary
+*.wav binary
+*.zip binary
+*.7z binary

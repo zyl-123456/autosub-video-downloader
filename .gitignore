@@ -30,7 +30,18 @@
 !/docs/
 !/extension/
 
+# 文档驱动开发框架（v5.0.1）
+!/.gitattributes
+!/START_HERE.md
+!/AGENTS.md
+!/verify.py
+!/开发驱动文档/
+
 # docs 内忽略编辑器杂物
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# 归档/临时产物
+/_archive-*/
+__pycache__/
