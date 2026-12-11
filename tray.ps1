@@ -28,7 +28,26 @@ if (-not $NodeExe) {
     exit 1
 }
 
-$Port = 8731
+# ---- resolve port: server writes the effective port to .runtime-port ----
+# config.json may override the port, so never hardcode 8731 here: read the
+# marker first, then config.json, then fall back to 8731.
+$Port = $null
+$portFile = Join-Path $Base '.runtime-port'
+if (Test-Path $portFile) {
+    $raw = (Get-Content $portFile -Raw -ErrorAction SilentlyContinue)
+    if ($raw) { $n = 0; if ([int]::TryParse($raw.Trim(), [ref]$n) -and $n -gt 0) { $Port = $n } }
+}
+if (-not $Port) {
+    $cfgFile = Join-Path $Base 'config.json'
+    if (Test-Path $cfgFile) {
+        try {
+            $cfg = Get-Content $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $n = 0
+            if ($cfg.port -and [int]::TryParse([string]$cfg.port, [ref]$n) -and $n -gt 0) { $Port = $n }
+        } catch { }
+    }
+}
+if (-not $Port) { $Port = 8731 }
 $UiUrl = "http://127.0.0.1:$Port"
 
 # ---- if port already listening, adopt it instead of starting a second one ----

@@ -6,7 +6,14 @@ const fs = require('fs');
 const path = require('path');
 
 const LOG_PATH = path.join(__dirname, '.task-log.json');
-const OUT_DIR = path.join(__dirname, 'downloaded videos');
+// 媒体库目录跟随 config.json 的 downloadDir（与 server.js 保持一致）
+const CFG = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8')); }
+  catch (e) { return {}; }
+})();
+const OUT_DIR = CFG.downloadDir && String(CFG.downloadDir).trim()
+  ? path.resolve(__dirname, String(CFG.downloadDir).trim())
+  : path.join(__dirname, 'downloaded videos');
 
 if (!fs.existsSync(LOG_PATH)) {
   console.log('未找到 .task-log.json，无需修复');
@@ -14,6 +21,16 @@ if (!fs.existsSync(LOG_PATH)) {
 }
 
 const arr = JSON.parse(fs.readFileSync(LOG_PATH, 'utf8'));
+
+// 视频 ID 在 yt-dlp 输出模板里永远是文件名末尾那个 [xxx]（标题里就算出现方括号也在它前面）。
+// 注意别写死 {11}：YouTube 是 11 位，B 站 BV 号是 12 位（BV1jm8s6GEQE），写死位数会全部漏匹配。
+const ID_RE = /\[([A-Za-z0-9_-]{6,})\]/g;
+function lastId(s) {
+  let m = null, last = null;
+  ID_RE.lastIndex = 0;
+  while ((m = ID_RE.exec(s)) !== null) last = m[1];
+  return last;
+}
 
 // 1) 扫描磁盘，只保留视频扩展名文件，建 ID -> 绝对路径映射
 const idMap = {};
@@ -25,8 +42,8 @@ function walk(dir) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) { walk(p); continue; }
     if (!VIDEO_EXT.test(e.name)) continue;
-    const m = e.name.match(/\[([A-Za-z0-9_-]{11})\]/);
-    if (m) idMap[m[1]] = p;
+    const id = lastId(e.name.replace(VIDEO_EXT, ''));
+    if (id) idMap[id] = p;
   }
 }
 walk(OUT_DIR);
@@ -39,12 +56,12 @@ let fixed = 0, skipped = 0;
 for (const t of arr) {
   const name = t.filename || '';
   if (!name.includes('\uFFFD')) continue;
-  const m = name.match(/\[([A-Za-z0-9_-]{11})\]/);
-  if (m && idMap[m[1]]) {
+  const id = lastId(name);
+  if (id && idMap[id]) {
     const oldName = t.filename;
-    t.filename = idMap[m[1]];
+    t.filename = idMap[id];
     fixed++;
-    console.log('修复: [' + m[1] + ']');
+    console.log('修复: [' + id + ']');
     console.log('  旧: ' + JSON.stringify(oldName));
     console.log('  新: ' + JSON.stringify(t.filename));
   } else {

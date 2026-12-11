@@ -11,15 +11,44 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const PORT = 8731;
-const BASE = __dirname;                       // D:\000-me-work\video-downloading
-const YTDL = path.join(BASE, 'yt-dlp.exe');
-const FFMPEG = path.join(BASE, 'ffmpeg', 'bin');
-const PROXY = 'http://127.0.0.1:7897';
-const OUT_DIR = path.join(BASE, 'downloaded videos');  // 媒体库：视频统一存这里
-const THUMB_DIR = path.join(OUT_DIR, '.thumbs');       // 封面缩略图缓存
+const BASE = __dirname;
+
+// ---------------------------------------------------------------------------
+// 配置：优先读项目目录 config.json，没有就用默认值。
+// 每个字段都真正生效（早先 port/proxy/downloadDir/python/whisperModel/language
+// 只是写在示例里、代码里全硬编码，等于文档骗人 —— 现已全部接线）。
+// ---------------------------------------------------------------------------
+const CFG = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8')); }
+  catch (e) { return {}; }
+})();
+const hasCfg = (k) => Object.prototype.hasOwnProperty.call(CFG, k);
+
+// 端口：config.port，缺省 8731
+const PORT = (() => {
+  const n = Number(CFG.port);
+  return Number.isFinite(n) && n > 0 && n < 65536 ? n : 8731;
+})();
+// 代理：显式写了 proxy 就以它为准（留空字符串 = 不走代理）；完全没写这个键时
+// 沿用历史默认 7897，保证老用户不配 config.json 也能下 YouTube。
+const PROXY = hasCfg('proxy') ? String(CFG.proxy || '').trim() : 'http://127.0.0.1:7897';
+// 保存目录：config.downloadDir（绝对路径，或相对项目目录）；留空 = 项目目录/downloaded videos
+const OUT_DIR = CFG.downloadDir && String(CFG.downloadDir).trim()
+  ? path.resolve(BASE, String(CFG.downloadDir).trim())
+  : path.join(BASE, 'downloaded videos');               // 媒体库：视频统一存这里
+const THUMB_DIR = path.join(OUT_DIR, '.thumbs');        // 封面缩略图缓存
 fs.mkdirSync(OUT_DIR, { recursive: true });
 fs.mkdirSync(THUMB_DIR, { recursive: true });
+
+const YTDL = path.join(BASE, 'yt-dlp.exe');
+// ffmpeg：只有项目内 ffmpeg/bin 真的存在才把它传给 yt-dlp，
+// 否则留空走 PATH（早先无条件传不存在的目录，yt-dlp 每次都要告警）
+const FFMPEG_DIR = path.join(BASE, 'ffmpeg', 'bin');
+const FFMPEG = fs.existsSync(FFMPEG_DIR) ? FFMPEG_DIR : '';
+// ffmpeg 可执行文件：项目内 ffmpeg/bin 优先，否则传裸名交给 PATH 解析
+const FFMPEG_BIN = FFMPEG
+  ? path.join(FFMPEG, 'ffmpeg.exe')
+  : (process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
 
 // yt-dlp 自愈：pip 会在同目录留下 ~108KB 的"启动器桩"exe，
 // 它运行时才去找 Python 里的 yt_dlp 模块，找不到就抛
@@ -29,11 +58,6 @@ const FIX_SCRIPT = path.join(BASE, 'fix-ytdlp.js');
 const YTDL_MIN_SIZE = 1024 * 1024;   // 小于 1MB 一律判定为启动器桩
 const ytdlpHealth = { ok: true, checking: false, message: '' };
 
-// 可选配置：读项目目录 config.json（没有就用默认值）
-const CFG = (() => {
-  try { return JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8')); }
-  catch (e) { return {}; }
-})();
 // 下载完成后是否"自动"离线转写。默认关闭——whisper large-v3 很吃 CPU/GPU，
 // 会让电脑卡顿；需要字幕时建议在前端点"🎙 生成字幕"手动触发，或在 config.json
 // 里设 "autoTranscribe": true 开启自动转写（仍会跳过已有中文字幕的视频）
@@ -63,6 +87,17 @@ function saveTaskState(task) {
   // 只保留最近 100 条，防止日志无限膨胀
   const arr = [...persistedTasks.values()].slice(-100);
   try { fs.writeFileSync(taskLogPath, JSON.stringify(arr, null, 2)); } catch (e) {}
+  pruneTasks();
+}
+
+// 内存任务表瘦身：进程内 tasks 只增不减，批量下载久了会一直涨。
+// 超过 300 条时丢弃最早"已结束"的任务（持久化里还留着，/open 有 URL 兜底，不影响找回文件）。
+function pruneTasks() {
+  if (tasks.size <= 300) return;
+  const finished = [...tasks.values()]
+    .filter(t => !t.proc && (t.status === 'done' || t.status === 'error' || t.status === 'canceled'))
+    .sort((a, b) => a.id - b.id);
+  while (tasks.size > 300 && finished.length) tasks.delete(finished.shift().id);
 }
 
 function sendSSE(res, event, data) {
@@ -188,8 +223,6 @@ function startDownload(task) {
   }
 
   const args = [
-    '--proxy', PROXY,
-    '--ffmpeg-location', FFMPEG,
     '-P', OUT_DIR,
     '-o', '%(title)s/%(title)s [%(id)s].%(ext)s',   // 每条视频自动建同名文件夹，视频+字幕都存里面
     '--newline',
@@ -202,12 +235,17 @@ function startDownload(task) {
     '--convert-subs', 'srt',
     '--embed-subs',
   ];
+  // 代理与 ffmpeg 位置都是"有才传"，避免把空值/不存在的路径塞给 yt-dlp
+  if (PROXY) args.unshift('--proxy', PROXY);
+  if (FFMPEG) args.unshift('--ffmpeg-location', FFMPEG);
 
   // Cookie 池：目录里所有 cookies*.txt 自动合并，按域名生效；
-  // 池为空时才尝试读浏览器（需浏览器未运行）。
+  // 池为空时才尝试读浏览器（config.cookiesFromBrowser 可显式指定 chrome/edge/...）
   const cookiePool = buildCookiePool();
   if (cookiePool) {
     args.push('--cookies', cookiePool);
+  } else if (CFG.cookiesFromBrowser && String(CFG.cookiesFromBrowser).trim()) {
+    args.push('--cookies-from-browser', String(CFG.cookiesFromBrowser).trim());
   } else {
     const chromeCookies = 'C:\\Users\\joe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cookies';
     const edgeCookies   = 'C:\\Users\\joe\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Cookies';
@@ -332,8 +370,54 @@ function startDownload(task) {
 // 离线语音转文字（复用 listen 项目的 conda 环境 + large-v3 模型）
 // 把视频/音频的语音转成简体中文字幕(SRT)，落进同名文件夹
 // ---------------------------------------------------------------------------
-const LISTEN_PY = 'C:\\Users\\joe\\.conda\\envs\\listen\\python.exe';
+// Python 解释器：config.python 优先；未配置时退回本机 listen 环境（历史默认），
+// 再不行交给 PATH 里的 python。写了路径但文件不存在时告警并降级，不会静默失败。
+const CONDA_LISTEN_PY = 'C:\\Users\\joe\\.conda\\envs\\listen\\python.exe';
+const PYTHON = (() => {
+  const cfg = CFG.python ? String(CFG.python).trim() : '';
+  if (cfg) {
+    if (!/[\\/]/.test(cfg) || fs.existsSync(cfg)) return cfg;   // 纯命令名（python/python3）交给 PATH
+    console.warn('[转写] config.json 的 python 路径不存在：' + cfg + '，自动降级');
+  }
+  if (fs.existsSync(CONDA_LISTEN_PY)) return CONDA_LISTEN_PY;
+  return process.platform === 'win32' ? 'python' : 'python3';
+})();
+// 转写子进程环境：把 whisperModel / language 真正传给 transcribe_video.py
+// （脚本读的就是 ASD_WHISPER_MODEL / ASD_LANGUAGE，早先没人注入，配置形同虚设）
+function pythonEnv() {
+  const env = Object.assign({}, process.env, { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' });
+  if (CFG.whisperModel && String(CFG.whisperModel).trim()) {
+    env.ASD_WHISPER_MODEL = path.resolve(BASE, String(CFG.whisperModel).trim());
+  }
+  if (CFG.language && String(CFG.language).trim()) {
+    env.ASD_LANGUAGE = String(CFG.language).trim();
+  }
+  return env;
+}
 const TRANSCRIBE_SCRIPT = path.join(BASE, 'transcribe_video.py');
+
+// ---------------------------------------------------------------------------
+// 从 URL 里抽"站点视频 ID"，用来在下载目录里按 [ID] 精确认领文件。
+// 早先写法是 url.match(/([A-Za-z0-9_-]{11})/) —— 只对 YouTube 的 11 位 ID 成立：
+// B 站 BV 号是 12 位（BV1jm8s6GEQE），会被截成 BV1jm8s6GE，永远匹配不上磁盘上的
+// [BV1jm8s6GEQE]，于是静默退化为"看 task.filename"，重下载时可能指到 .srt 上去。
+// ---------------------------------------------------------------------------
+function extractVideoId(rawUrl) {
+  const s = String(rawUrl || '');
+  try {
+    const u = new URL(s);
+    const v = u.searchParams.get('v');                       // YouTube: ?v=ID
+    if (v && /^[A-Za-z0-9_-]{6,}$/.test(v)) return v;
+    let m = u.pathname.match(/\/video\/(BV[0-9A-Za-z]{10})/i); // B 站: /video/BVxxxxxxxxxx
+    if (m) return m[1];
+    m = u.pathname.match(/\/(?:shorts|embed|live|v|reel|video)\/([A-Za-z0-9_-]{6,})/);
+    if (m) return m[1];
+    const seg = u.pathname.split('/').filter(Boolean).pop() || ''; // 兜底：末段路径
+    if (/^[A-Za-z0-9_-]{6,}$/.test(seg)) return seg;
+  } catch (e) { /* 不是标准 URL，走下面 */ }
+  const m = s.match(/(BV[0-9A-Za-z]{10})/);                  // 裸 BV 号等
+  return m ? m[1] : '';
+}
 
 // 根据已完成任务的 filename 找到对应的视频文件绝对路径
 function resolveVideoFile(task) {
@@ -343,37 +427,40 @@ function resolveVideoFile(task) {
   return null;
 }
 
-// 从任务找视频文件：优先按 URL 里的 11 位视频 ID 在目录里精确查找本次下载的视频
+// 从任务找视频文件：优先按 URL 里的视频 ID 在目录里精确查找本次下载的视频
 // （不依赖 task.filename，因为下载完成时安全网可能误指其他视频）；filename 仅作后备
 function resolveVideoByTask(task) {
-  if (task && task.url) {
-    const m = task.url.match(/([A-Za-z0-9_-]{11})/);
-    if (m) {
-      const id = m[1];
-      const exts = ['.webm', '.mp4', '.mkv', '.flv', '.mov', '.m4v', '.avi'];
-      let found = null;
-      const walk = (dir) => {
-        let entries;
-        try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
-        catch (e) { return; }
-        for (const e of entries) {
-          const p = path.join(dir, e.name);
-          try {
-            if (e.isDirectory()) { walk(p); continue; }
-            if (!exts.some(x => e.name.toLowerCase().endsWith(x))) continue;
-            if (e.name.includes('[' + id + ']')) { found = p; return; }
-          } catch (e) { /* ignore */ }
-        }
-      };
-      walk(OUT_DIR);
-      if (found) return found;
-    }
+  const id = task && task.url ? extractVideoId(task.url) : '';
+  if (id) {
+    const tag = '[' + id + ']';
+    const exts = ['.webm', '.mp4', '.mkv', '.flv', '.mov', '.m4v', '.avi'];
+    let found = null;
+    const walk = (dir) => {
+      if (found) return;
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+      catch (e) { return; }
+      for (const e of entries) {
+        const p = path.join(dir, e.name);
+        try {
+          if (e.isDirectory()) { walk(p); continue; }
+          if (!exts.some(x => e.name.toLowerCase().endsWith(x))) continue;
+          if (e.name.includes(tag)) { found = p; return; }
+        } catch (e) { /* ignore */ }
+      }
+    };
+    walk(OUT_DIR);
+    if (found) return found;
   }
   return resolveVideoFile(task);
 }
 
 function startTranscribe(task) {
-  const videoPath = resolveVideoFile(task);
+  // 定位视频：/transcribe 已算出绝对路径时直接用；否则按视频 ID 精确定位，
+  // 最后才退回 task.filename（避免 filename 落到 .srt 上导致"找不到视频"）
+  const videoPath = (task.videoPath && fs.existsSync(task.videoPath))
+    ? task.videoPath
+    : (resolveVideoByTask(task) || resolveVideoFile(task));
   if (!videoPath) {
     task.status = 'error';
     task.lastError = '找不到对应的视频文件，无法生成字幕';
@@ -398,15 +485,15 @@ function startTranscribe(task) {
   task.kind = 'transcribe';     // 标记任务类型，前端据此显示不同文案
   task.log = [];
 
-  const env = Object.assign({}, process.env, { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' });
+  const env = pythonEnv();
   let proc;
   try {
-    proc = spawn(LISTEN_PY, [TRANSCRIBE_SCRIPT, videoPath], {
+    proc = spawn(PYTHON, [TRANSCRIBE_SCRIPT, videoPath], {
       cwd: BASE, windowsHide: true, env
     });
   } catch (e) {
     task.status = 'error';
-    task.lastError = '启动转写进程失败：' + e.message;
+    task.lastError = '启动转写进程失败（解释器：' + PYTHON + '）：' + e.message;
     saveTaskState(task);
     broadcast(task);
     return;
@@ -519,11 +606,9 @@ const { execFile } = require('child_process');
 // 本目录 ffmpeg/bin 只有 ffmpeg.exe，没有 ffprobe —— 直接解析 ffmpeg 输出取时长+分辨率
 function ffprobeMeta(vidPath) {
   return new Promise((resolve) => {
-    const ff = path.join(FFMPEG, 'ffmpeg.exe');
-    execFile(ff, ['-hide_banner', '-i', vidPath], { timeout: 30000 }, () => {
-      // ffmpeg 无输出文件会报错退出，但元数据在 stderr 里
-    });
-    execFile(ff, ['-hide_banner', '-i', vidPath], { timeout: 30000 }, (err, stdout, stderr) => {
+    // ffmpeg 在没有输出文件时会"报错退出"，但元数据（Duration / 分辨率）在 stderr 里，
+    // 所以这里忽略 err，只解析 stderr。早先同一命令被 execFile 调了两遍，白跑一次。
+    execFile(FFMPEG_BIN, ['-hide_banner', '-i', vidPath], { timeout: 30000 }, (err, stdout, stderr) => {
       const out = stderr || '';
       const dm = out.match(/Duration:\s*(\d+):(\d+):(\d+)/);
       let duration = 0;
@@ -539,8 +624,7 @@ function makeThumb(vidPath, thumbName) {
   return new Promise((resolve) => {
     const out = path.join(THUMB_DIR, thumbName);
     if (fs.existsSync(out)) return resolve(true);   // 缓存命中
-    const ff = path.join(FFMPEG, 'ffmpeg.exe');
-    execFile(ff, ['-y', '-ss', '1', '-i', vidPath, '-frames:v', '1',
+    execFile(FFMPEG_BIN, ['-y', '-ss', '1', '-i', vidPath, '-frames:v', '1',
       '-vf', 'scale=480:-1', '-q:v', '4', out], { timeout: 60000 }, (err) => {
       resolve(!err && fs.existsSync(out));
     });
@@ -554,7 +638,8 @@ async function videoMeta(vidPath, baseName, dirName, hasSub) {
   const duration = meta ? meta.duration : 0;
   const height = meta ? meta.height : 0;
   return {
-    title: baseName.replace(/\s*\[[A-Za-z0-9_-]{11}\]$/, ''),
+    // 标题：去掉结尾的 [ID]（ID 长度因站而异，YouTube 11 位、B 站 BV 12 位…，别写死位数）
+    title: baseName.replace(/\s*\[[^\]]{4,}\]$/, ''),
     dir: dirName,
     file: path.basename(vidPath),
     duration, height, hasSub,
@@ -591,9 +676,9 @@ function broadcast(task) {
   }
 }
 function sanitize(t) {
-  // hasSub：优先用下载完成时预算的值（按视频 ID 定位视频后判定，准确）；
-  // 没有预算值时（如转写任务）再按 filename 兜底
-  let hasSub = (typeof t.hasSub === 'boolean') ? t.hasSub : false;
+  // hasSub：下载完成时已按视频 ID 定位后预算过一次，直接用；
+  // 没有预算值时（如转写任务 / 刚从持久化恢复）按 filename 现算
+  let hasSub = typeof t.hasSub === 'boolean' ? t.hasSub : false;
   if (typeof t.hasSub !== 'boolean' && t.filename && /\.(webm|mp4|mkv)$/i.test(t.filename)) {
     hasSub = hasChineseSubForFile(t.filename);
   }
@@ -603,6 +688,27 @@ function sanitize(t) {
     filename: t.filename || '', merging: !!t.merging, lastError: t.lastError || '',
     kind: t.kind || '', subtitle: t.subtitle || '', hasSub
   };
+}
+
+// 打开文件 / 打开所在文件夹并选中。
+// 用 execFile 传 argv，不再拼 `start "" "path"` 这种 shell 命令——
+// 标题里带引号、& 、% 的文件名会直接把命令拆坏（Windows 视频标题里并不罕见）。
+function openPath(filePath, mode) {
+  const done = () => {};
+  if (process.platform === 'darwin') {
+    execFile('open', mode === 'file' ? [filePath] : ['-R', filePath], { windowsHide: true }, done);
+    return;
+  }
+  if (process.platform !== 'win32') {
+    execFile('xdg-open', [mode === 'file' ? filePath : path.dirname(filePath)], { windowsHide: true }, done);
+    return;
+  }
+  if (mode === 'file') {
+    // start 是 cmd 内建命令，第一个空参数是窗口标题占位，不能省
+    execFile('cmd.exe', ['/c', 'start', '', filePath], { windowsHide: true }, done);
+  } else {
+    execFile('explorer.exe', ['/select,', filePath], { windowsHide: true }, done);
+  }
 }
 
 const server = http.createServer((req, res) => {
@@ -700,8 +806,16 @@ const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
-      const id = JSON.parse(body).id;
-      const t = tasks.get(id);
+      // 这里原来直接 JSON.parse(body).id —— 请求体不合法会在回调里抛未捕获异常，
+      // Node 默认直接带崩整个服务。加一层兜底，坏请求只回 400。
+      let id = null;
+      try { id = JSON.parse(body).id; } catch (e) {}
+      if (id == null) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'bad request body' }));
+        return;
+      }
+      const t = tasks.get(id) || tasks.get(String(id));
       if (t && t.proc) { t.proc.kill('SIGTERM'); t.status = 'canceled'; broadcast(t); }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
@@ -714,16 +828,17 @@ const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
-      let id = null, url = '';
-      try { ({ id, url } = JSON.parse(body)); } catch (e) {}
+      // 注意别用 url 当局部变量名：外层 url 是 req.url（路由判断用的），遮蔽后极易改错
+      let id = null, bodyUrl = '';
+      try { ({ id, url: bodyUrl } = JSON.parse(body)); } catch (e) {}
       // 与 /open 同样的查找顺序：内存 -> 持久化按 id -> 持久化按 url
       // 注意：persistedTasks 的 key 来自 JSON（字符串），而前端传的 id 是数字，需同时尝试两种类型
       const idKey = String(id);
       let t = tasks.get(id) || tasks.get(idKey) || persistedTasks.get(id) || persistedTasks.get(idKey);
-      if (!t && url) {
+      if (!t && bodyUrl) {
         let match = null;
         for (const p of persistedTasks.values()) {
-          if (p.url === url && p.status === 'done') {
+          if (p.url === bodyUrl && p.status === 'done') {
             if (!match || (p.savedAt && p.savedAt > match.savedAt)) match = p;
           }
         }
@@ -734,8 +849,8 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({ ok: false, error: 'task not done or no file' }));
         return;
       }
-      // 找到视频文件绝对路径；找不到（如持久化里只有相对名）则尝试拼 BASE
-      const videoPath = resolveVideoFile(t);
+      // 找到视频文件绝对路径：按视频 ID 精确定位优先，找不到再退回 filename
+      const videoPath = resolveVideoByTask(t) || resolveVideoFile(t);
       if (!videoPath) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'video file not found on disk' }));
@@ -759,17 +874,17 @@ const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
-      let id = null, mode = 'folder', url = '';
-      try { ({ id, mode, url } = JSON.parse(body)); } catch (e) {}
+      let id = null, mode = 'folder', bodyUrl = '';
+      try { ({ id, mode, url: bodyUrl } = JSON.parse(body)); } catch (e) {}
       // 查找顺序：内存里 → 持久化按 id → 持久化按 url 找最后一次匹配
       // （最后这个兜底是为了应对服务重启后 id 失效但磁盘文件还在的情况）
       // 注意 persistedTasks 的 key 来自 JSON（字符串），前端传的 id 是数字，需同时尝试两种类型
       const idKey = String(id);
       let t = tasks.get(id) || tasks.get(idKey) || persistedTasks.get(id) || persistedTasks.get(idKey);
-      if (!t && url) {
+      if (!t && bodyUrl) {
         let match = null;
         for (const p of persistedTasks.values()) {
-          if (p.url === url && p.status === 'done') {
+          if (p.url === bodyUrl && p.status === 'done') {
             if (!match || (p.savedAt && p.savedAt > match.savedAt)) match = p;
           }
         }
@@ -800,10 +915,7 @@ const server = http.createServer((req, res) => {
         return;
       }
       // folder 模式：资源管理器打开并选中该文件；file 模式：用默认播放器播放
-      const cmd = mode === 'file'
-        ? `start "" "${filePath}"`
-        : `explorer /select,"${filePath}"`;
-      require('child_process').exec(cmd, { windowsHide: true });
+      openPath(filePath, mode);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
     });
@@ -834,10 +946,7 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({ ok: false, error: 'file missing' }));
         return;
       }
-      const cmd = mode === 'file'
-        ? `start "" "${filePath}"`
-        : `explorer /select,"${filePath}"`;
-      require('child_process').exec(cmd, { windowsHide: true });
+      openPath(filePath, mode);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
     });
@@ -870,7 +979,12 @@ server.on('error', (err) => {
 server.listen(PORT, () => {
   console.log(`yt-dlp download UI is running at http://127.0.0.1:${PORT}`);
   console.log(`Save directory: ${OUT_DIR}`);
+  console.log(`Python (字幕转写): ${PYTHON}`);
   console.log('Keep this window OPEN while using the UI. Close it to stop the service.');
+
+  // 把生效端口写进 .runtime-port：托盘(tray.ps1)、一键启动(启动下载器.vbs) 读它，
+  // 这样 config.json 改了 port 之后，外层的启动器不会还傻等 8731。
+  try { fs.writeFileSync(path.join(BASE, '.runtime-port'), String(PORT)); } catch (e) {}
 
   // 启动即体检：yt-dlp 是 108KB 的 pip 桩或缺失时，后台自动拉官方独立版
   ensureYtdlp();

@@ -22,8 +22,8 @@ IF NOT EXIST "%BASE%yt-dlp.exe" IF NOT EXIST "%BASE%yt-dlp" (
 
 echo ============================================================
 echo   yt-dlp download UI is starting...
-echo   Open in browser:  http://127.0.0.1:%PORT%
-echo   Save directory:   %BASE%
+echo   Open in browser:  http://127.0.0.1:%PORT%   (port may be changed in config.json)
+echo   Save directory:   %BASE%downloaded videos   (or config.json downloadDir)
 echo   Keep this window OPEN. Close it to stop the service.
 echo ============================================================
 echo.

@@ -51,14 +51,16 @@ A local video downloader with a web UI. Paste links → downloads best quality v
 
 | 配置项 | 说明 |
 |---|---|
-| `port` | 网页界面端口，默认 8731 |
-| `proxy` | HTTP 代理。**访问 YouTube 必须走代理**（如 Clash 的 `http://127.0.0.1:7897`）；只下 B 站可留空 |
-| `downloadDir` | 视频保存目录，留空 = 项目目录本身 |
-| `python` | **自动字幕功能必填**：指向装了 faster-whisper 的 Python 解释器 |
+| `port` | 网页界面端口，默认 8731。改了之后托盘与 `启动下载器.vbs` 会自动跟随（服务启动时把生效端口写进 `.runtime-port`）；**浏览器扩展写死 8731**，改端口需同步改 `extension/popup.js` 与 `background.js` |
+| `proxy` | yt-dlp 走哪个 HTTP 代理。**不写这个键** = 沿用默认 `http://127.0.0.1:7897`；写了空字符串 `""` = 不走代理（只下 B 站时可以这么设） |
+| `downloadDir` | 视频保存目录，绝对路径或相对项目目录均可；留空 = 项目目录下的 `downloaded videos` |
+| `python` | **自动字幕功能用**：转写用的 Python 解释器。可写绝对路径，也可只写 `python` / `python3` 走 PATH；留空 = 自动用本机 `listen` 环境（找不到则退回 PATH 的 `python`）。启动时控制台会打印实际使用哪个 |
 | `whisperModel` | 本地 Whisper 模型目录；留空 = 首次转写时自动下载 large-v3（约 3GB）到用户缓存 |
 | `language` | 转写语言，默认 `zh`（简体中文） |
-| `cookiesFromBrowser` | 留空则优先用项目目录的 `cookies.txt`；也可填 `"chrome"` / `"edge"` 直接读浏览器 |
+| `cookiesFromBrowser` | 留空 = 先用目录里的 `cookies*.txt` 池，池为空再自动探测 Chrome/Edge；填 `chrome` / `edge` / `firefox` 则强制从该浏览器读 |
 | `autoTranscribe` | 下载完成后是否**自动**离线转写。默认 `false`（转写很吃资源会卡电脑，建议按需手动点「🎙 生成字幕」）；设 `true` 开启自动转写（仍跳过已有中文字幕的视频） |
+
+> 以上字段全部真实生效（早期版本只有 `autoTranscribe` 接线，其余是硬编码，2026-12-11 已修）。`config.json` 里没写的键一律走默认值，不写也能跑。
 
 ### 第 3 步（可选）：启用自动字幕的 Python 环境
 
@@ -145,6 +147,7 @@ node server.js
 ├── start.vbs / start.bat# 控制台模式启动器
 ├── 启动下载器.vbs       # 一键启动：托盘模式 + 自动打开下载界面
 ├── tray.vbs / tray.ps1 # 托盘常驻模式（无黑窗口 + 系统托盘图标 + 开机自启）
+├── _verify-videoid.js   # 回归测试：视频 ID 抽取 + 按 [ID] 定位文件（node _verify-videoid.js）
 ├── extension/            # Chrome/Edge 浏览器扩展（一键下载当前页视频）
 └── docs/                 # 截图等文档资源
 ```
