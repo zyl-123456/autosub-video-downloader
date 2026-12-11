@@ -385,8 +385,12 @@ function startDownload(task) {
 const F2_EXE = (() => {
   const cfg = CFG.f2 ? String(CFG.f2).trim() : '';
   if (cfg) return cfg;
-  const def = 'E:\\F2\\venv\\Scripts\\f2.exe';   // 本项目在 E 盘装的专用环境
-  return fs.existsSync(def) ? def : 'f2';
+  // 默认装在项目内 .f2-venv（跟项目一起管理；.gitignore 白名单天然排除）；
+  // 其次兼容早先装在 E 盘的位置；最后才交给 PATH。
+  const local = path.join(BASE, '.f2-venv', 'Scripts', 'f2.exe');
+  if (fs.existsSync(local)) return local;
+  const eDrive = 'E:\\F2\\venv\\Scripts\\f2.exe';
+  return fs.existsSync(eDrive) ? eDrive : 'f2';
 })();
 const DOUYIN_COOKIE_HINT =
   '抖音需要一份新鲜的浏览器 Cookie（平台会校验浏览器指纹，程序自己读不到 Chrome 158+ 的加密库）：' +
@@ -1245,6 +1249,7 @@ server.listen(PORT, () => {
   console.log(`yt-dlp download UI is running at http://127.0.0.1:${PORT}`);
   console.log(`Save directory: ${OUT_DIR}`);
   console.log(`Python (字幕转写): ${PYTHON}`);
+  console.log(`抖音下载器 (f2): ${F2_EXE}`);
   console.log('Keep this window OPEN while using the UI. Close it to stop the service.');
 
   // 把生效端口写进 .runtime-port：托盘(tray.ps1)、一键启动(启动下载器.vbs) 读它，
