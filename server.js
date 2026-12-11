@@ -77,6 +77,13 @@ let persistedTasks = (() => {
   } catch (e) { return new Map(); }
 })();
 
+// 任务编号必须接着历史最大值往下走：原先每次重启都从 1 开始，
+// 新任务的 id 会覆盖掉持久化里同号的老任务（历史记录被悄悄吃掉）。
+taskSeq = [...persistedTasks.keys()]
+  .map(Number)
+  .filter(n => Number.isFinite(n) && n > 0)
+  .reduce((m, n) => Math.max(m, n), 0);
+
 function saveTaskState(task) {
   persistedTasks.set(task.id, {
     id: task.id, url: task.url,
