@@ -25,9 +25,9 @@ fs.mkdirSync(path.join(OUT_DIR, '诱饵'), { recursive: true });
 fs.writeFileSync(path.join(OUT_DIR, '假标题', '假标题 [BV1jm8s6GEQE].mp4'), '');
 fs.writeFileSync(path.join(OUT_DIR, '诱饵', '诱饵 [BV1jm8s6GE].mp4'), '');
 
-const code = [cutFn('extractVideoId'), cutFn('resolveVideoFile'), cutFn('resolveVideoByTask')].join('\n');
+const code = [cutFn('extractVideoId'), cutFn('normalizeDouyinUrl'), cutFn('resolveVideoFile'), cutFn('resolveVideoByTask')].join('\n');
 const mod = new Function('fs', 'path', 'OUT_DIR', 'BASE', code +
-  '\nreturn { extractVideoId, resolveVideoByTask };')(fs, path, OUT_DIR, BASE);
+  '\nreturn { extractVideoId, normalizeDouyinUrl, resolveVideoByTask };')(fs, path, OUT_DIR, BASE);
 
 const idCases = [
   ['https://www.bilibili.com/video/BV1jm8s6GEQE?', 'BV1jm8s6GEQE'],
@@ -36,6 +36,8 @@ const idCases = [
   ['https://youtu.be/dQw4w9WgXcQ', 'dQw4w9WgXcQ'],
   ['https://www.youtube.com/shorts/abc123XYZ_-', 'abc123XYZ_-'],
   ['https://www.douyin.com/video/7301234567890123456', '7301234567890123456'],
+  // 抖音"主页 + 弹窗"形态：真实 ID 在 modal_id，不在路径里
+  ['https://www.douyin.com/user/MS4wLjABAAAA0CrCDOHtxmelO7pE?from_tab_name=main&modal_id=7717704896325611250', '7717704896325611250'],
   ['https://v.douyin.com/iRNBho6u/', 'iRNBho6u'],
   ['BV1jm8s6GEQE', 'BV1jm8s6GEQE'],
   ['not a url at all', '']
@@ -46,7 +48,21 @@ for (const [inp, want] of idCases) {
   const got = mod.extractVideoId(inp);
   const ok = got === want;
   if (!ok) fail++;
-  console.log((ok ? 'OK  ' : 'FAIL') + '  ' + inp + '  ->  ' + JSON.stringify(got) + (ok ? '' : '  期望 ' + JSON.stringify(want)));
+  console.log((ok ? 'OK  ' : 'FAIL') + '  ' + inp.slice(0, 72) + '  ->  ' + JSON.stringify(got) + (ok ? '' : '  期望 ' + JSON.stringify(want)));
+}
+
+console.log('--- normalizeDouyinUrl（抖音弹窗地址应改写成 /video/<id>） ---');
+const normCases = [
+  ['https://www.douyin.com/user/MS4wLjABAAAA0CrCDOHtxmelO7pE?from_tab_name=main&modal_id=7717704896325611250',
+   'https://www.douyin.com/video/7717704896325611250'],
+  ['https://www.douyin.com/video/7301234567890123456', 'https://www.douyin.com/video/7301234567890123456'],
+  ['https://www.bilibili.com/video/BV1jm8s6GEQE', 'https://www.bilibili.com/video/BV1jm8s6GEQE']
+];
+for (const [inp, want] of normCases) {
+  const got = mod.normalizeDouyinUrl(inp);
+  const ok = got === want;
+  if (!ok) fail++;
+  console.log((ok ? 'OK  ' : 'FAIL') + '  ' + got);
 }
 
 console.log('--- resolveVideoByTask（真文件 [BV1jm8s6GEQE] + 11 位诱饵 [BV1jm8s6GE]） ---');

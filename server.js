@@ -256,7 +256,8 @@ function startDownload(task) {
     }
   }
 
-  args.push(task.url);
+  // 抖音网页版地址先规范化成 /video/<aweme_id>，否则 yt-dlp 报 Unsupported URL
+  args.push(normalizeDouyinUrl(task.url));
 
   task.status = 'downloading';
   task.percent = 0;
@@ -408,6 +409,9 @@ function extractVideoId(rawUrl) {
     const u = new URL(s);
     const v = u.searchParams.get('v');                       // YouTube: ?v=ID
     if (v && /^[A-Za-z0-9_-]{6,}$/.test(v)) return v;
+    // 抖音/TikTok 网页版：从主页点开视频是个弹窗，页面地址不跳转，真实视频 ID 在 modal_id 里
+    const mid = u.searchParams.get('modal_id');
+    if (mid && /^\d{15,}$/.test(mid)) return mid;
     let m = u.pathname.match(/\/video\/(BV[0-9A-Za-z]{10})/i); // B 站: /video/BVxxxxxxxxxx
     if (m) return m[1];
     m = u.pathname.match(/\/(?:shorts|embed|live|v|reel|video)\/([A-Za-z0-9_-]{6,})/);
@@ -417,6 +421,20 @@ function extractVideoId(rawUrl) {
   } catch (e) { /* 不是标准 URL，走下面 */ }
   const m = s.match(/(BV[0-9A-Za-z]{10})/);                  // 裸 BV 号等
   return m ? m[1] : '';
+}
+
+// 抖音网页地址规范化：/user/<sec_uid>?modal_id=<aweme_id> 这种形态
+// yt-dlp 的 Douyin extractor 不认（报 Unsupported URL），只认 /video/<aweme_id>。
+// 从浏览器扩展一键发送当前页时，拿到的恰恰是前者，所以下载前统一改写。
+function normalizeDouyinUrl(raw) {
+  const s = String(raw || '');
+  try {
+    const u = new URL(s);
+    if (!/(^|\.)douyin\.com$/i.test(u.hostname)) return s;
+    const mid = u.searchParams.get('modal_id');
+    if (mid && /^\d{15,}$/.test(mid)) return 'https://www.douyin.com/video/' + mid;
+    return s;
+  } catch (e) { return s; }
 }
 
 // 根据已完成任务的 filename 找到对应的视频文件绝对路径
