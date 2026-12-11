@@ -379,55 +379,23 @@ function startDownload(task) {
 }
 
 // ---------------------------------------------------------------------------
-// 抖音下载（f2）
-// 背景：yt-dlp 2026.12 的 Douyin 提取器请求 aweme/detail 时不做签名，被平台
-// Argus 风控返回 403，然后抛 "Fresh cookies (not necessarily logged in) are
-// needed" —— 这句是硬编码兜底文案，喂真实 cookie 也一样（已实测 + 多源印证）。
-// 因此抖音改走 f2（第三方库，自己算 a_bogus 签名），但抖音同时校验浏览器
-// 指纹（Uifid），所以仍需一份"新鲜"的登录态 cookie。
-//
-// Cookie 从项目的 cookies 池自动取（任何 cookies*.txt 里 douyin.com 的行），
-// 也可在 config.json 用 f2Cookie 直接给整串；f2 可执行文件路径用 f2 字段覆盖。
+// 抖音下载（浏览器抓流，实现在 douyin-browser.js）
+// 背景：yt-dlp 2026.12 的 Douyin 提取器请求 aweme/detail 时不带签名，被平台
+// Argus 风控返回 403，抛的 "Fresh cookies (not necessarily logged in) are
+// needed" 是硬编码兜底文案，喂真实 cookie 也一样（实测 + 多源印证）。
+// 换 f2（会算 a_bogus）：2026-12 起接口改版，返回 200 + 空响应体，同样拿不到。
+// 最终方案：用本机 Chrome 打开视频页，抓播放器自己请求的媒体流地址
+// （media-video / media-audio），带 Referer 下载后 ffmpeg 合成 ——
+// CDN 只校验 Referer/UA，不校验签名，实测稳定。
 // ---------------------------------------------------------------------------
-const F2_EXE = (() => {
-  const cfg = CFG.f2 ? String(CFG.f2).trim() : '';
-  if (cfg) return cfg;
-  // 默认装在项目内 .f2-venv（跟项目一起管理；.gitignore 白名单天然排除）；
-  // 其次兼容早先装在 E 盘的位置；最后才交给 PATH。
-  const local = path.join(BASE, '.f2-venv', 'Scripts', 'f2.exe');
-  if (fs.existsSync(local)) return local;
-  const eDrive = 'E:\\F2\\venv\\Scripts\\f2.exe';
-  return fs.existsSync(eDrive) ? eDrive : 'f2';
-})();
-const DOUYIN_COOKIE_HINT =
-  '抖音需要一份新鲜的浏览器 Cookie（平台会校验浏览器指纹，程序自己读不到 Chrome 158+ 的加密库）：' +
-  '用扩展「Get cookies.txt LOCALLY」在已打开的抖音页面导出，保存为 cookies-douyin.txt 放进项目目录，再重试即可。';
+const DOUYIN_HELPER = path.join(BASE, 'douyin-browser.js');
+const DOUYIN_HINT = '抖音下载失败：请在真实浏览器里确认该视频能正常播放（已删除 / 私密 / 需要人机验证的作品抓不到流）。';
 
 function isDouyinUrl(u) {
   try { return /(^|\.)douyin\.com$/i.test(new URL(String(u)).hostname); } catch (e) { return false; }
 }
 
-// 从 cookies*.txt 池里挑出属于该域名的 cookie，拼成 f2 -k 需要的 "k=v; k2=v2"
-function cookieStringFor(host) {
-  const seen = new Map();
-  let names = [];
-  try { names = fs.readdirSync(BASE).filter(n => /^cookies.*\.txt$/i.test(n)); } catch (e) {}
-  for (const n of names) {
-    let lines = [];
-    try { lines = fs.readFileSync(path.join(BASE, n), 'utf8').split(/\r?\n/); } catch (e) { continue; }
-    for (const line of lines) {
-      if (!line || line.startsWith('#')) continue;
-      const p = line.split('\t');
-      if (p.length < 7) continue;
-      const dom = String(p[0]).replace(/^\./, '').toLowerCase();
-      if (host !== dom && !host.endsWith('.' + dom)) continue;
-      if (p[5] && p[6]) seen.set(p[5], p[6]);
-    }
-  }
-  return [...seen.entries()].map(([k, v]) => k + '=' + v).join('; ');
-}
-
-// 把 f2 的输出按行切好再解码（和 yt-dlp 一样处理 GBK / 半个多字节字符）
+// 把子进程输出按行切好再解码（和 yt-dlp 一样处理 GBK / 半个多字节字符）
 function pipeLines(proc, onLine) {
   let rawBuf = Buffer.alloc(0);
   const onData = (buf) => {
@@ -467,158 +435,109 @@ function safeName(s, max = 80) {
   return out || 'douyin';
 }
 
-// 在目录里找最新的视频文件（f2 保存下来的成品）
-function newestVideoIn(dir) {
-  const exts = ['.mp4', '.webm', '.mkv', '.mov', '.m4v'];
-  let best = null;
-  const walk = (d) => {
-    let entries = [];
-    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch (e) { return; }
-    for (const e of entries) {
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) { walk(p); continue; }
-      if (!exts.some(x => e.name.toLowerCase().endsWith(x))) continue;
-      try {
-        const st = fs.statSync(p);
-        if (!best || st.mtimeMs > best.mtimeMs) best = { file: p, mtimeMs: st.mtimeMs };
-      } catch (e) {}
-    }
-  };
-  walk(dir);
-  return best ? best.file : null;
-}
-
-// 把 f2 的输出文件映射成项目规范路径：<标题>/<标题> [aweme_id].ext
-// f2 的命名模板是 昵称_作品ID_文案，这里从中拆出「文案」当标题（没有文案就用昵称）。
-// 单独成函数是为了能被回归测试覆盖（文件名拆分是最容易出错的一环）。
-function douyinDestPath(srcFile, awemeId, outDir) {
+// 把产物映射成项目规范路径：<标题>/<标题> [aweme_id].mp4
+// 单独成函数是为了能被回归测试覆盖（文件名拆分最容易出错）。
+function douyinDestPath(srcFile, awemeId, outDir, titleHint) {
   const base = path.basename(String(srcFile)).replace(/\.[^.]+$/, '');
-  const ext = path.extname(String(srcFile));
-  // ID 优先从"整个路径"里找：万一 f2 把文案里的 / 变成了子目录，
-  // 文件名部分就不含 ID 了，只认 basename 会丢掉 ID。
+  const ext = path.extname(String(srcFile)) || '.mp4';
+  // ID 优先从"整个路径"里找；拿不到就用 URL 里的 aweme id 兜底
   const id = (String(srcFile).match(/(\d{15,})/) || [])[1] || String(awemeId || '');
-  let title = base;
-  if (id && base.includes(id)) {
-    const parts = base.split('_');
-    const i = parts.findIndex(x => x.includes(id));
-    const after = i >= 0 ? parts.slice(i + 1).join('_') : '';
-    const before = i > 0 ? parts.slice(0, i).join('_') : '';
-    title = after || before || id;
-  } else if (id && !base) {
-    title = id;
+  let title = String(titleHint || '').replace(/\s*-\s*抖音\s*$/, '').trim();
+  if (!title) {
+    title = base;
+    if (id && base.includes(id)) {
+      const parts = base.split('_');
+      const i = parts.findIndex(x => x.includes(id));
+      const after = i >= 0 ? parts.slice(i + 1).join('_') : '';
+      const before = i > 0 ? parts.slice(0, i).join('_') : '';
+      title = after || before || id;
+    }
   }
   title = safeName(title);
   const destDir = path.join(outDir, title);
   return { id, title, destDir, destFile: path.join(destDir, `${title} [${id || 'unknown'}]${ext}`) };
 }
 
+// 抖音下载：调 douyin-browser.js（用真实 Chrome 抓播放器自己发出的媒体流地址）
 function startDouyinDownload(task) {
   task.status = 'downloading';
   task.percent = 0;
   task.log = [];
   task.kind = 'douyin';
 
-  const awemeId = extractVideoId(task.url);
-  const cookie = (CFG.f2Cookie && String(CFG.f2Cookie).trim()) || cookieStringFor('douyin.com');
-  if (!cookie) {
-    task.status = 'error';
-    task.lastError = DOUYIN_COOKIE_HINT;
-    saveTaskState(task); broadcast(task);
-    return;
-  }
-
-  const tmpDir = path.join(OUT_DIR, '.f2tmp-' + task.id);
+  const tmpDir = path.join(OUT_DIR, '.dytmp-' + task.id);
   try { fs.mkdirSync(tmpDir, { recursive: true }); } catch (e) {}
-
-  // -M one：单个作品；-n：命名模板（昵称_作品ID_文案，服务端再按项目规范重命名）
-  const args = [
-    'dy', '-M', 'one',
-    '-u', normalizeDouyinUrl(task.url),
-    '-p', tmpDir,
-    '-n', '{nickname}_{aweme_id}_{desc}',
-    '-k', cookie,
-  ];
 
   const env = Object.assign({}, process.env, { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' });
   let proc;
   try {
-    proc = spawn(F2_EXE, args, { cwd: BASE, windowsHide: true, env });
+    proc = spawn(process.execPath, [DOUYIN_HELPER, normalizeDouyinUrl(task.url), tmpDir], {
+      cwd: BASE, windowsHide: true, env,
+    });
   } catch (e) {
-    task.status = 'error'; task.lastError = '启动 f2 失败：' + e.message;
+    task.status = 'error'; task.lastError = '启动抖音下载器失败：' + e.message;
     saveTaskState(task); broadcast(task);
     return;
   }
   task.proc = proc;
 
-  // f2 不输出可解析的总进度，至少把"已落盘多少 MB"反映到界面上，别让进度条干等
-  const poll = setInterval(() => {
-    const f = newestVideoIn(tmpDir);
-    if (!f) return;
-    try {
-      task.size = (fs.statSync(f).size / 1048576).toFixed(1) + ' MiB';
-      broadcast(task);
-    } catch (e) {}
-  }, 2000);
-  const stopPoll = () => { clearInterval(poll); };
+  let title = '';
+  let outFile = '';
 
   proc.on('error', (e) => {
-    stopPoll();
     task.status = 'error';
-    task.lastError = `f2 启动失败（${F2_EXE}）：${e.message}`;
+    task.lastError = '抖音下载器启动失败：' + e.message;
     saveTaskState(task); broadcast(task);
   });
 
   pipeLines(proc, (line) => {
     task.log.push(line);
     if (task.log.length > 200) task.log.shift();
-    const pm = line.match(/(\d{1,3})%/);          // f2 若输出百分比就用它
-    if (pm) { task.percent = Math.min(99, parseInt(pm[1], 10)); broadcast(task); }
-    if (/403|Forbidden/i.test(line)) task.lastError = DOUYIN_COOKIE_HINT;
-    else if (/\bERROR\b/.test(line) && !task.lastError) task.lastError = line.replace(/^\s*ERROR\s*/, '').trim();
+    let m;
+    if ((m = line.match(/^\[标题\]\s*(.+)$/))) {
+      title = m[1].trim();
+    } else if ((m = line.match(/^\[进度\]\s*(\d+)%/))) {
+      task.percent = Math.max(task.percent, Math.min(99, parseInt(m[1], 10)));
+      broadcast(task);
+    } else if ((m = line.match(/^\[完成\]\s*(.+?)\|(.*)$/))) {
+      outFile = m[1].trim();
+      if (m[2].trim()) title = m[2].trim();
+    } else if ((m = line.match(/^\[错误\]\s*(.+)$/))) {
+      task.lastError = m[1].trim();
+    }
   });
 
   proc.on('close', (code) => {
-    stopPoll();
     task.proc = null;
-    if (code === 0) {
-      const src = newestVideoIn(tmpDir);
-      if (!src) {
-        task.status = 'error';
-        task.lastError = task.lastError || 'f2 未产出视频文件（可能链接失效或需要更新 yt-dlp/f2）';
-        saveTaskState(task); broadcast(task);
-        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
-        return;
-      }
-      // 按项目规范落盘：<标题>/<标题> [aweme_id].ext
-      const dest = douyinDestPath(src, awemeId, OUT_DIR);
-      const destDir = dest.destDir;
-      const destFile = dest.destFile;
+    if (code === 0 && outFile && fs.existsSync(outFile)) {
+      const dest = douyinDestPath(outFile, extractVideoId(task.url), OUT_DIR, title);
       try {
-        fs.mkdirSync(destDir, { recursive: true });
-        fs.renameSync(src, destFile);
+        fs.mkdirSync(dest.destDir, { recursive: true });
+        fs.renameSync(outFile, dest.destFile);
       } catch (e) {
         task.status = 'error';
         task.lastError = '保存文件失败：' + e.message;
         saveTaskState(task); broadcast(task);
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e2) {}
         return;
       }
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
 
       task.status = 'done';
       task.percent = 100;
-      task.filename = destFile;
-      task.hasSub = hasChineseSubForFile(destFile);
+      task.filename = dest.destFile;
+      task.hasSub = hasChineseSubForFile(dest.destFile);
       saveTaskState(task); broadcast(task);
 
       if (AUTO_TRANSCRIBE && !task.hasSub) {
-        const subTask = { id: ++taskSeq, url: task.url, filename: destFile, status: 'queued', percent: 0, log: [] };
+        const subTask = { id: ++taskSeq, url: task.url, filename: dest.destFile, status: 'queued', percent: 0, log: [] };
         tasks.set(subTask.id, subTask);
         saveTaskState(subTask); broadcast(subTask);
         startTranscribe(subTask);
       }
     } else {
       task.status = 'error';
-      if (!task.lastError) task.lastError = `f2 退出码 ${code}。` + DOUYIN_COOKIE_HINT;
+      if (!task.lastError) task.lastError = '抖音下载器退出码 ' + code + '。' + DOUYIN_HINT;
       saveTaskState(task); broadcast(task);
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
     }
@@ -1256,7 +1175,7 @@ server.listen(PORT, () => {
   console.log(`yt-dlp download UI is running at http://127.0.0.1:${PORT}`);
   console.log(`Save directory: ${OUT_DIR}`);
   console.log(`Python (字幕转写): ${PYTHON}`);
-  console.log(`抖音下载器 (f2): ${F2_EXE}`);
+  console.log(`抖音下载器: 浏览器抓流 (${path.basename(DOUYIN_HELPER)})`);
   console.log('Keep this window OPEN while using the UI. Close it to stop the service.');
 
   // 把生效端口写进 .runtime-port：托盘(tray.ps1)、一键启动(启动下载器.vbs) 读它，
