@@ -1,55 +1,46 @@
 # -*- coding: utf-8 -*-
 """
-音频/视频 -> 字幕(SRT) 离线转写脚本
+音频/视频 -> 中文字幕(SRT) 离线转写脚本
 ========================================
-基于 faster-whisper（Whisper large-v3），完全离线推理，不联网、不上传任何数据。
+复用 listen 项目的能力：
+  - conda 环境 (faster-whisper 1.2.1, zhconv)，位于 LOCALAPPDATA 下的 listen 环境
+  - 已下载的 large-v3 模型，位于 LOCALAPPDATA/Listen/models/faster-whisper-large-v3
+  - 同一套 CUDA 准备 / GPU->CPU 回退逻辑（来自 listen/src/core/recognizer.py）
 
 用法：
-  python transcribe_video.py <视频或音频路径> [--out <输出srt路径>] [--lang zh]
+  python transcribe_video.py <视频或音频路径> [--out <输出srt路径>]
 
 特性：
-  - 自动用 ffmpeg 抽音频(16kHz mono wav 临时文件)
-  - faster-whisper 内置 VAD 自动切句，输出带时间戳的 SRT（默认简体中文）
-  - 有 NVIDIA 显卡时自动用 GPU(CUDA)，否则回退 CPU
-  - 输出形如 [进度] N% / [完成] 的协议行，供 server.js 解析推进度条
-
-依赖（装进某个 Python 环境即可，server 端在 config.json 里指向它）：
-  pip install faster-whisper zhconv
-
-模型：
-  - 默认首次运行自动从 HuggingFace 下载 large-v3 到用户缓存目录
-  - 或在 config.json 的 whisperModel 里指定本地模型目录（离线机器）
+  - 用项目自带 ffmpeg 抽音频(16kHz mono wav 临时文件)
+  - faster-whisper 内置 VAD 自动切句，输出带时间戳的 SRT（简体中文）
+  - 不依赖 listen 的 GUI / 悬浮球（不会弹任何窗口）
+  - 仅离线推理，不联网
+  - 模型路径读取 LOCALAPPDATA 下的 Listen/models/faster-whisper-large-v3
 """
 import os
 import sys
 import shutil
-import argparse
 import subprocess
+import argparse
 
 # ----------------------------------------------------------------------------
-# 路径配置
+# 路径配置（与 listen 项目保持一致）
 # ----------------------------------------------------------------------------
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-
-# ffmpeg：优先项目内 ffmpeg/bin，其次 PATH
-_ff_local = os.path.join(SCRIPT_DIR, "ffmpeg", "bin", "ffmpeg.exe")
-FFMPEG = _ff_local if os.path.exists(_ff_local) else "ffmpeg"
-
-# 由 server.js 通过环境变量注入（config.json: whisperModel / language）
-MODEL_DIR = os.environ.get("ASD_WHISPER_MODEL", "").strip()
+FFMPEG = os.path.join(SCRIPT_DIR, "ffmpeg", "bin", "ffmpeg.exe")
+MODEL_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+    "Listen", "models", "faster-whisper-large-v3"
+)
 MODEL_SIZE = "large-v3"
-LANGUAGE = os.environ.get("ASD_LANGUAGE", "zh").strip() or "zh"
 
 
 # ----------------------------------------------------------------------------
-# CUDA 准备：给 ctranslate2 补 cublas DLL（Windows + N 卡才需要）
-# 思路来自社区：优先从本机 Ollama / CUDA Toolkit 里找现成的 CUDA DLL，
-# 复制到 ctranslate2 包目录，免去用户单独装 CUDA。
+# CUDA 准备逻辑（搬运自 listen/src/core/recognizer.py，运行前必须执行）
 # ----------------------------------------------------------------------------
 def _find_cuda_dll_dirs():
     candidates = []
-    ollama = os.path.expandvars(os.path.join(
-        "%LOCALAPPDATA%", "Programs", "Ollama", "lib", "ollama"))
+    ollama = os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\lib\ollama")
     if os.path.isdir(ollama):
         for name in sorted(os.listdir(ollama)):
             if name.startswith("cuda_v"):
@@ -127,6 +118,8 @@ def ensure_cuda_dlls():
 # 抽音频
 # ----------------------------------------------------------------------------
 def extract_audio(video_path, tmp_wav):
+    if not os.path.exists(FFMPEG):
+        raise RuntimeError(f"找不到 ffmpeg: {FFMPEG}")
     cmd = [
         FFMPEG, "-y", "-i", video_path,
         "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", tmp_wav,
@@ -150,7 +143,7 @@ def srt_time(seconds):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def write_srt(segments, out_path, to_simplified=True):
+def write_srt(segments, out_path):
     def to_simplified(text):
         try:
             from zhconv import convert as _c
@@ -164,70 +157,110 @@ def write_srt(segments, out_path, to_simplified=True):
             text = (seg.text or "").strip()
             if not text:
                 continue
+            idx += 1
             start = getattr(seg, "start", None)
             end = getattr(seg, "end", None)
             if start is None or end is None:
                 continue
-            idx += 1
             f.write(f"{idx}\n")
             f.write(f"{srt_time(start)} --> {srt_time(end)}\n")
             f.write(to_simplified(text) + "\n\n")
     return idx
 
 
-def load_model():
-    from faster_whisper import WhisperModel
-    has_gpu = ensure_cuda_dlls()
-    print(f"[信息] GPU 驱动检测: {'有' if has_gpu else '无（将使用 CPU）'}", flush=True)
-
-    # 指定了本地模型目录则离线加载；否则传模型名让 faster-whisper 自动下载
-    model_arg = MODEL_DIR if MODEL_DIR else MODEL_SIZE
-    kwargs = dict(local_files_only=True) if MODEL_DIR else {}
-
-    if has_gpu:
-        try:
-            model = WhisperModel(model_arg, device="cuda", compute_type="float16", **kwargs)
-            # 空推理验证 CUDA 真正可用
-            import numpy as np
-            list(model.transcribe(np.zeros(16000, dtype=np.float32), language=LANGUAGE))
-            print("[信息] 使用 GPU (CUDA float16)", flush=True)
-            return model
-        except Exception as e:
-            print(f"[警告] CUDA 不可用，回退 CPU: {e}", flush=True)
-    model = WhisperModel(model_arg, device="cpu", compute_type="int8", **kwargs)
-    print("[信息] 使用 CPU (int8)", flush=True)
-    return model
-
-
 # ----------------------------------------------------------------------------
 # 主流程
 # ----------------------------------------------------------------------------
+def _start_parent_watchdog():
+    """父进程死亡看门狗（2026-11-11 TomCat 批事故后加装）。
+
+    事故链：backend 内存耗尽崩溃重启 3 次，每次在飞的转写器成孤儿，
+    各抱 2-3GB 主机内存 + CUDA 上下文不放 → 内存更紧 → 崩得更勤（死亡螺旋）。
+    本看门狗每 30 秒查一次父进程，死了就 os._exit 硬退（CUDA 上下文随进程释放）。
+
+    激活方式：调用方（reference_library.run_process）注入环境变量
+    GPU_TRANSCRIBE_PARENT_PID=<父进程PID>；手动运行不传变量则完全不生效。
+    测试可另传 GPU_TRANSCRIBE_WATCHDOG_INTERVAL=<秒> 缩短轮询间隔。
+    已知小坑：父 PID 被系统回收复用时会误判"还活着"（概率极低，可接受）。"""
+    import ctypes
+    import threading
+    import time
+    ppid = os.environ.get("GPU_TRANSCRIBE_PARENT_PID")
+    if not ppid:
+        return
+    try:
+        ppid = int(ppid)
+        interval = float(os.environ.get("GPU_TRANSCRIBE_WATCHDOG_INTERVAL", "30"))
+    except ValueError:
+        return
+    if ppid <= 0 or interval <= 0:
+        return
+    k = ctypes.windll.kernel32
+
+    def _parent_alive(pid):
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        k.CloseHandle(h)
+        return True
+
+    def _watch():
+        while True:
+            if not _parent_alive(ppid):
+                # 父已死：硬退。不走清理路径（模型已加载时清理反而拖时间），
+                # 临时 wav 由操作者/重试路径覆盖，SRT 半成品会被重试完整重写。
+                os._exit(3)
+            time.sleep(interval)
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("input")
     ap.add_argument("--out", default=None, help="输出 srt 路径（默认与输入同目录同名）")
-    ap.add_argument("--lang", default=LANGUAGE, help="字幕语言（默认 zh）")
     args = ap.parse_args()
+
+    _start_parent_watchdog()  # 模型加载前先上岗（加载本身要 20 秒+占显存）
 
     src = os.path.abspath(args.input)
     if not os.path.exists(src):
         print(f"[错误] 找不到输入文件: {src}")
         sys.exit(2)
 
-    # 输出路径：与输入同目录，名为 <原名>.<语言>.srt
+    # 输出路径：与输入同目录，名为 <原名>.zh.srt
     if args.out:
         out_path = os.path.abspath(args.out)
     else:
         base, _ = os.path.splitext(src)
-        out_path = base + f".{args.lang}.srt"
+        out_path = base + ".zh.srt"
 
     # 已是 srt 则跳过
     if src.lower().endswith(".srt"):
         print("[提示] 输入已是 srt，无需转写。")
         sys.exit(0)
 
-    print(f"[信息] 模型: {MODEL_DIR if MODEL_DIR else MODEL_SIZE + '（自动下载）'}", flush=True)
-    model = load_model()
+    has_gpu = ensure_cuda_dlls()
+    print(f"[信息] GPU 驱动检测: {'有' if has_gpu else '无（将使用 CPU）'}")
+
+    from faster_whisper import WhisperModel
+
+    print(f"[信息] 加载模型: {MODEL_DIR}")
+    if has_gpu:
+        try:
+            model = WhisperModel(MODEL_DIR, device="cuda", compute_type="float16",
+                                 local_files_only=True)
+            # 空推理验证 CUDA 真正可用
+            list(model.transcribe(__import__("numpy").zeros(16000, dtype=__import__("numpy").float32),
+                                  language="zh"))
+            print("[信息] 使用 GPU (CUDA float16)", flush=True)
+        except Exception as e:
+            print(f"[警告] CUDA 不可用，回退 CPU: {e}", flush=True)
+            model = WhisperModel(MODEL_DIR, device="cpu", compute_type="int8",
+                                 local_files_only=True)
+    else:
+        model = WhisperModel(MODEL_DIR, device="cpu", compute_type="int8",
+                             local_files_only=True)
 
     tmp_wav = src + ".tmp_extract.wav"
     is_audio_input = src.lower().endswith((".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac"))
@@ -239,18 +272,32 @@ def main():
             extract_audio(src, tmp_wav)
             audio_path = tmp_wav
 
-        print(f"[信息] 开始转写({args.lang})...", flush=True)
+        print("[信息] 开始转写(简体中文)...", flush=True)
         segments, info = model.transcribe(
             audio_path,
-            language=args.lang if args.lang != "auto" else None,
+            language="zh",
             vad_filter=True,
             vad_parameters=dict(min_silence_duration_ms=500),
-            beam_size=5,
+            beam_size=5,  # 2026-10-14 老大要求最高精度：AB 实测 beam=5 为质量基准（100%），beam=2 为 99.5% 但快 1.64 倍；按指令取精度优先
             temperature=0.0,
-            initial_prompt="以下是普通话的句子，使用简体中文。" if args.lang.startswith("zh") else None,
+            # 2026-10-25 普朗特批次修复：影视解说视频含大量剧中音乐/英文原声段，
+            # condition_on_previous_text=True（默认）在纯音乐段会产生"转写循环"——
+            # 同一句重复 500+ 次直到结尾（实测 BV1Qcn7zME6j 533 次/BV1zPNK6aE6o 532 次）。
+            # 关闭后每窗口独立解码，音乐段输出空段而非死循环；语义连贯性由 beam=5 保底。
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6,
+            compression_ratio_threshold=2.4,
+            initial_prompt="以下是普通话的句子，使用简体中文。",
         )
         # 注意：必须先把生成器耗完并收集，才能安全清理临时文件
-        seg_list = list(segments)
+        # faster-whisper 1.2.1 无 progress_callback 参数，转写结果是逐段生成器，
+        # 这里边消费边按 info.duration 打印 [进度] X%（调用方 reference_library 会解析）
+        total_duration = getattr(info, 'duration', 0) or 0
+        seg_list = []
+        for seg in segments:
+            seg_list.append(seg)
+            if total_duration:
+                print(f"[进度] {int(seg.end / total_duration * 100)}%", flush=True)
         count = write_srt(seg_list, out_path)
         print(f"[完成] 共 {count} 条字幕 -> {out_path}", flush=True)
         if count == 0:
