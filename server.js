@@ -477,6 +477,30 @@ function newestVideoIn(dir) {
   return best ? best.file : null;
 }
 
+// 把 f2 的输出文件映射成项目规范路径：<标题>/<标题> [aweme_id].ext
+// f2 的命名模板是 昵称_作品ID_文案，这里从中拆出「文案」当标题（没有文案就用昵称）。
+// 单独成函数是为了能被回归测试覆盖（文件名拆分是最容易出错的一环）。
+function douyinDestPath(srcFile, awemeId, outDir) {
+  const base = path.basename(String(srcFile)).replace(/\.[^.]+$/, '');
+  const ext = path.extname(String(srcFile));
+  // ID 优先从"整个路径"里找：万一 f2 把文案里的 / 变成了子目录，
+  // 文件名部分就不含 ID 了，只认 basename 会丢掉 ID。
+  const id = (String(srcFile).match(/(\d{15,})/) || [])[1] || String(awemeId || '');
+  let title = base;
+  if (id && base.includes(id)) {
+    const parts = base.split('_');
+    const i = parts.findIndex(x => x.includes(id));
+    const after = i >= 0 ? parts.slice(i + 1).join('_') : '';
+    const before = i > 0 ? parts.slice(0, i).join('_') : '';
+    title = after || before || id;
+  } else if (id && !base) {
+    title = id;
+  }
+  title = safeName(title);
+  const destDir = path.join(outDir, title);
+  return { id, title, destDir, destFile: path.join(destDir, `${title} [${id || 'unknown'}]${ext}`) };
+}
+
 function startDouyinDownload(task) {
   task.status = 'downloading';
   task.percent = 0;
@@ -555,20 +579,9 @@ function startDouyinDownload(task) {
         return;
       }
       // 按项目规范落盘：<标题>/<标题> [aweme_id].ext
-      const base = path.basename(src).replace(/\.[^.]+$/, '');
-      const ext = path.extname(src);
-      const id = (base.match(/(\d{15,})/) || [])[1] || awemeId;
-      let title = base;
-      if (id) {
-        const parts = base.split('_');
-        const i = parts.findIndex(x => x.includes(id));
-        const after = i >= 0 ? parts.slice(i + 1).join('_') : '';
-        const before = i > 0 ? parts.slice(0, i).join('_').replace(new RegExp('^' + id + '_?'), '') : '';
-        title = (after || before || id);
-      }
-      title = safeName(title);
-      const destDir = path.join(OUT_DIR, title);
-      const destFile = path.join(destDir, `${title} [${id || task.id}]${ext}`);
+      const dest = douyinDestPath(src, awemeId, OUT_DIR);
+      const destDir = dest.destDir;
+      const destFile = dest.destFile;
       try {
         fs.mkdirSync(destDir, { recursive: true });
         fs.renameSync(src, destFile);
